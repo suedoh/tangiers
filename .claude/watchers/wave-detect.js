@@ -1,0 +1,93 @@
+// 4h Elliott Wave detector for the BTC coach: finished 5-wave moves and the A-B-C after them. Pure: no I/O.
+// Rules are frozen (docs/superpowers/specs/2026-11-29-wave-detector-design.md); the coach and the history test
+// (scripts/research/wave-odds-test.js) both run this file, so what is measured is what is shown.
+//   Bar   = { t, o, h, l, c, ct }   (ms; ct = Binance close time + 1)
+//   Swing = { i, t, price, kind: 'H' | 'L' }   (i indexes the bars of that call only; never stored)
+
+const K = 3; // a swing is the highest (lowest) bar of the 3 on each side, known 3 closed bars later
+const MIN_CORR = 0.236; // waves 2 and 4 (and B, C) are at least 23.6% of the wave before
+const FINISH = 0.382; // finished = a close back at least 38.2% of the last leg
+const LOOKBACK = 300; // 4h bars searched (50 days)
+const EXPIRE = 60; // 4h bars (10 days) a finished structure waits for its next part
+
+function swings(bars, k = K) {
+  const out = [];
+  for (let i = k; i + k < bars.length; i++) {
+    let hi = true, lo = true;
+    for (let j = i - k; j <= i + k && (hi || lo); j++) {
+      if (j === i) continue;
+      // Equal highs (lows) side by side: the first one is the swing
+      if (j < i ? bars[j].h >= bars[i].h : bars[j].h > bars[i].h) hi = false;
+      if (j < i ? bars[j].l <= bars[i].l : bars[j].l < bars[i].l) lo = false;
+    }
+    if (hi) out.push({ i, t: bars[i].t, price: bars[i].h, kind: 'H' });
+    if (lo) out.push({ i, t: bars[i].t, price: bars[i].l, kind: 'L' });
+  }
+  return out;
+}
+
+// Index of the highest high / lowest low in bars[a..b] (first one on a tie), from sparse tables built once per call
+function extremes(bars) {
+  const n = bars.length, hi = [bars.map((_, i) => i)], lo = [bars.map((_, i) => i)];
+  for (let p = 1; 1 << p <= n; p++) {
+    const ph = hi[p - 1], pl = lo[p - 1], half = 1 << (p - 1), h = [], l = [];
+    for (let i = 0; i + (1 << p) <= n; i++) {
+      const a = ph[i], b = ph[i + half], c = pl[i], d = pl[i + half];
+      h.push(bars[b].h > bars[a].h ? b : a); l.push(bars[d].l < bars[c].l ? d : c);
+    }
+    hi.push(h); lo.push(l);
+  }
+  const span = (a, b) => 31 - Math.clz32(b - a + 1);
+  return {
+    max: (a, b) => { const p = span(a, b), x = hi[p][a], y = hi[p][b - (1 << p) + 1]; return bars[y].h > bars[x].h ? y : x; },
+    min: (a, b) => { const p = span(a, b), x = lo[p][a], y = lo[p][b - (1 << p) + 1]; return bars[y].l < bars[x].l ? y : x; },
+  };
+}
+
+// The best finished-or-not 5-wave count in the last LOOKBACK bars: six alternating swings P0..P5, each wave end the true
+// extreme between its neighbours, P5 the extreme from P4 to now. accept(imp) can rule counts out (the tracker skips
+// counts it has reported). Best = most textbook guidelines met, then the most recent start.
+function findImpulse(bars, sw, accept = () => true) {
+  const n = bars.length, from = Math.max(0, n - LOOKBACK), ex = extremes(bars), at = new Map();
+  for (const s of sw) if (s.i >= from) at.set(`${s.kind}${s.i}`, s);
+  let best = null;
+  for (const dir of ['down', 'up']) {
+    const top = dir === 'down' ? 'H' : 'L', bot = dir === 'down' ? 'L' : 'H', sg = dir === 'down' ? 1 : -1;
+    const ext = dir === 'down' ? ex.max : ex.min, opp = dir === 'down' ? ex.min : ex.max;
+    const all = sw.filter(s => s.kind === top), first = all.findIndex(s => s.i >= from), tops = first < 0 ? [] : all.slice(first);
+    for (let x = 0; x < tops.length; x++) {
+      // P0 is a real turn: a higher high than the swing high before it (lower low for up). A lower high inside the drop
+      // (76,169 on Nov 7, under the Nov 4 top of 81,188) is part of wave 1, not a new start
+      const prev = all[first + x - 1];
+      if (prev && sg * (tops[x].price - prev.price) <= 0) continue;
+      for (let y = x + 1; y < tops.length; y++) for (let z = y + 1; z < tops.length; z++) {
+      const [p0, p2, p4] = [tops[x], tops[y], tops[z]];
+      if (p4.i + 1 >= n) continue;
+      const p1 = at.get(`${bot}${opp(p0.i, p2.i)}`), p3 = at.get(`${bot}${opp(p2.i, p4.i)}`), p5 = at.get(`${bot}${opp(p4.i + 1, n - 1)}`);
+      if (!p1 || !p3 || !p5) continue;
+      if (ext(p0.i, p1.i) !== p0.i || ext(p1.i, p3.i) !== p2.i || ext(p3.i, p5.i) !== p4.i) continue;
+      const w1 = sg * (p0.price - p1.price), w2 = sg * (p2.price - p1.price), w3 = sg * (p2.price - p3.price);
+      const w4 = sg * (p4.price - p3.price), w5 = sg * (p4.price - p5.price);
+      if (w2 >= w1) continue; // wave 2 erases wave 1
+      if (w3 < w1 && w3 < w5) continue; // wave 3 the shortest
+      if (sg * (p4.price - p1.price) >= 0) continue; // wave 4 enters wave 1's territory
+      if (sg * (p5.price - p3.price) >= 0) continue; // wave 5 makes no new extreme past wave 3
+      if (w2 / w1 < MIN_CORR || w4 / w3 < MIN_CORR) continue;
+      const score = (w3 > w1 && w3 > w5) + (w2 / w1 >= 0.382 && w2 / w1 <= 0.786) + (w4 / w3 >= 0.236 && w4 / w3 <= 0.5);
+      const imp = { dir, pts: [p0, p1, p2, p3, p4, p5], score };
+      if (!accept(imp)) continue;
+      if (!best || score > best.score || (score === best.score && p0.t > best.pts[0].t)) best = imp;
+      }
+    }
+  }
+  return best;
+}
+
+// The first bar, once P5 is a known swing, that closes back at least FINISH of wave 5
+function impulseFinish(bars, imp) {
+  const [, , , , p4, p5] = imp.pts, sg = imp.dir === 'down' ? 1 : -1, line = p5.price + FINISH * (p4.price - p5.price);
+  for (let j = p5.i + K; j < bars.length; j++) if (sg * (bars[j].c - line) >= 0) return { i: j, t: bars[j].t, close: bars[j].c };
+  return null;
+}
+
+module.exports = { K, MIN_CORR, FINISH, LOOKBACK, EXPIRE, swings, findImpulse, impulseFinish };
