@@ -54,11 +54,11 @@ function findImpulse(bars, sw, accept = () => true) {
   for (const dir of ['down', 'up']) {
     const top = dir === 'down' ? 'H' : 'L', bot = dir === 'down' ? 'L' : 'H', sg = dir === 'down' ? 1 : -1;
     const ext = dir === 'down' ? ex.max : ex.min, opp = dir === 'down' ? ex.min : ex.max;
-    const all = sw.filter(s => s.kind === top), first = all.findIndex(s => s.i >= from), tops = first < 0 ? [] : all.slice(first);
+    const tops = sw.filter(s => s.kind === top && s.i >= from);
     for (let x = 0; x < tops.length; x++) {
-      // P0 is a real turn: a higher high than the swing high before it (lower low for up). A lower high inside the drop
-      // (76,169 on Nov 7, under the Nov 4 top of 81,188) is part of wave 1, not a new start
-      const prev = all[first + x - 1];
+      // P0 is a real turn: a higher high than the swing high before it in the window (lower low for up). A lower high
+      // inside the drop (76,169 on Nov 7, under the Nov 4 top of 81,188) is part of wave 1, not a new start
+      const prev = tops[x - 1];
       if (prev && sg * (tops[x].price - prev.price) <= 0) continue;
       for (let y = x + 1; y < tops.length; y++) for (let z = y + 1; z < tops.length; z++) {
       const [p0, p2, p4] = [tops[x], tops[y], tops[z]];
@@ -90,4 +90,85 @@ function impulseFinish(bars, imp) {
   return null;
 }
 
-module.exports = { K, MIN_CORR, FINISH, LOOKBACK, EXPIRE, swings, findImpulse, impulseFinish };
+// The A-B-C after a 5-wave move: three alternating swings against it, each the true extreme between its neighbours, C
+// the extreme from B to now. B is at least MIN_CORR of A and never past P5, C at least MIN_CORR of B. A C short of A's
+// end is a "weak C". On a choice, the earliest A, then B.
+function findABC(bars, sw, imp) {
+  const n = bars.length, p5 = imp.pts[5], u = imp.dir === 'down' ? 1 : -1, ex = extremes(bars);
+  const ext = u > 0 ? ex.max : ex.min, opp = u > 0 ? ex.min : ex.max, aKind = u > 0 ? 'H' : 'L';
+  const as = sw.filter(s => s.kind === aKind && s.i > p5.i);
+  const bs = sw.filter(s => s.kind !== aKind && s.i > p5.i), at = new Map(as.map(s => [s.i, s]));
+  for (const a of as) for (const b of bs) {
+    if (b.i <= a.i || b.i + 1 >= n) continue;
+    const c = at.get(ext(b.i + 1, n - 1));
+    if (!c || ext(p5.i, b.i) !== a.i || opp(a.i, c.i) !== b.i) continue;
+    const A = u * (a.price - p5.price), Bk = u * (a.price - b.price), C = u * (c.price - b.price);
+    if (Bk < MIN_CORR * A || C < MIN_CORR * Bk || u * (b.price - p5.price) <= 0) continue;
+    return { pts: [a, b, c], weakC: u * (c.price - a.price) < 0 };
+  }
+  return null;
+}
+
+// The first bar, once C is a known swing, that closes back at least FINISH of C
+function abcFinish(bars, imp, abc) {
+  const [, b, c] = abc.pts, u = imp.dir === 'down' ? 1 : -1, line = c.price - u * FINISH * (c.price - b.price);
+  for (let j = c.i + K; j < bars.length; j++) if (u * (bars[j].c - line) <= 0) return { i: j, t: bars[j].t, close: bars[j].c };
+  return null;
+}
+
+// ── The tracker: walks closed 4h bars one at a time, following one structure at a time ──────────────────────────────
+// Tracker   = { phase: 'seek' | 'impulse' | 'abc', lastT, recent: Structure[] (last 3, newest last), seen: string[] }
+// Structure = { id, dir, imp: Pt[6], abc: Pt[3] | null, weakC, events: WaveEvent[], endT: number | null }
+// WaveEvent = { type, id, dir, side, imp, abc, weakC, at: { t, ct, close }, wrongIf }
+// A Pt is { t, price }. At each bar the detector sees the last LOOKBACK + K bars up to it and nothing later, and an
+// event's `at` is the bar it is first reported on. A structure open in the tracker is recent.at(-1) with endT null.
+const fresh = () => ({ phase: 'seek', lastT: 0, recent: [], seen: [] });
+const pt = s => ({ t: s.t, price: s.price });
+const impId = imp => `${imp.dir}-${imp.pts[0].t}-${imp.pts[5].t}`;
+
+function waveStep(bars, tracker, now = Infinity) {
+  const B = bars.filter(b => b.ct <= now), tr = tracker ? JSON.parse(JSON.stringify(tracker)) : fresh(), events = [];
+  const span = LOOKBACK + K, seen = new Set(tr.seen);
+  for (let e = span - 1; e < B.length; e++) {
+    if (B[e].t <= tr.lastT) continue;
+    const Wb = B.slice(e + 1 - span, e + 1), last = Wb.length - 1, bar = Wb[last], sw = swings(Wb);
+    const cur = tr.phase === 'seek' ? null : tr.recent.at(-1);
+    const emit = (type, side, wrongIf) => {
+      const ev = { type, id: cur.id, dir: cur.dir, side, imp: cur.imp, abc: cur.abc, weakC: cur.weakC, at: { t: bar.t, ct: bar.ct, close: bar.c }, wrongIf };
+      cur.events.push(ev); events.push(ev); seen.add(`${type}:${cur.id}`);
+    };
+    const end = () => { cur.endT = bar.t; tr.phase = 'seek'; };
+    if (tr.phase === 'seek') {
+      const imp = findImpulse(Wb, sw, x => !seen.has(`impulse-finished:${impId(x)}`) && impulseFinish(Wb, x)?.i === last);
+      if (imp) {
+        const s = { id: impId(imp), dir: imp.dir, imp: imp.pts.map(pt), abc: null, weakC: false, events: [], endT: null };
+        tr.recent = [...tr.recent, s].slice(-3); tr.phase = 'impulse';
+        const cur2 = s, ev = { type: 'impulse-finished', id: s.id, dir: s.dir, side: s.dir === 'down' ? 'BUY' : 'SELL', imp: s.imp, abc: null, weakC: false,
+          at: { t: bar.t, ct: bar.ct, close: bar.c }, wrongIf: s.imp[5].price };
+        cur2.events.push(ev); events.push(ev); seen.add(`impulse-finished:${s.id}`);
+      }
+    } else {
+      const u = cur.dir === 'down' ? 1 : -1, p5 = cur.imp[5].price, since = Math.round((bar.t - cur.events.at(-1).at.t) / (bar.ct - bar.t));
+      const impSide = u > 0 ? 'BUY' : 'SELL', abcSide = u > 0 ? 'SELL' : 'BUY';
+      if (tr.phase === 'impulse') {
+        const idx = new Map(Wb.map((b, i) => [b.t, i])), i5 = idx.get(cur.imp[5].t);
+        const imp = { dir: cur.dir, pts: cur.imp.map((p, k) => ({ ...p, i: k === 5 ? i5 : idx.get(p.t) })) };
+        const abc = i5 === undefined ? null : findABC(Wb, sw, imp), f = abc && abcFinish(Wb, imp, abc);
+        if (u * (bar.c - p5) < 0) { emit('impulse-invalid', impSide, p5); end(); }
+        else if (f && f.i === last) {
+          cur.abc = abc.pts.map(pt); cur.weakC = abc.weakC; tr.phase = 'abc';
+          emit('abc-finished', abcSide, cur.abc[2].price);
+        } else if (since >= EXPIRE) { emit('impulse-expired', impSide, p5); end(); }
+      } else {
+        const c = cur.abc[2].price;
+        if (u * (bar.c - c) > 0) { emit('abc-invalid', abcSide, c); end(); }
+        else if (u * (bar.c - p5) < 0 || since >= EXPIRE) end(); // the drop (rise) resumed past wave 5, or 10 days passed
+      }
+    }
+    tr.lastT = bar.t;
+  }
+  tr.seen = [...seen];
+  return { tracker: tr, events };
+}
+
+module.exports = { K, MIN_CORR, FINISH, LOOKBACK, EXPIRE, swings, findImpulse, impulseFinish, findABC, abcFinish, waveStep };

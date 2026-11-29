@@ -9,9 +9,11 @@ const H4 = 4 * 3600e3;
 const upTo = iso => FIX.filter(b => b.ct <= Date.parse(iso));
 const within = (t, from, to) => t >= Date.parse(from) && t <= Date.parse(to);
 
-// Synthetic 4h bars walking straight lines between turning prices, barsPerLeg bars per leg
-function zig(prices, barsPerLeg = 5) {
+// Synthetic 4h bars walking straight lines between turning prices, barsPerLeg bars per leg, after `lead` flat bars
+// (the tracker only evaluates bars with a full LOOKBACK window behind them)
+function zig(prices, barsPerLeg = 5, lead = 0) {
   const t0 = Date.parse('2030-01-01T00:00Z'), bars = [{ t: t0, o: prices[0], h: prices[0], l: prices[0], c: prices[0], ct: t0 + H4 }];
+  for (let k = 0; k < lead; k++) { const t = bars.at(-1).t + H4; bars.push({ ...bars[0], t, ct: t + H4 }); }
   for (let k = 1; k < prices.length; k++) {
     const a = prices[k - 1], b = prices[k];
     for (let m = 1; m <= barsPerLeg; m++) {
@@ -61,4 +63,77 @@ test('finishes about Nov 22', () => {
 test('no finish before P5 is a known swing', () => {
   const imp = impulse(upTo('2026-11-23T00:00Z'));
   assert.equal(W.impulseFinish(upTo('2026-11-21T12:00Z'), imp), null);
+});
+
+// ── The A-B-C and the tracker ────────────────────────────────────────────────────────────────────────────────────────
+const NOV = () => impulse(upTo('2026-11-23T00:00Z'));
+
+test('finds the Nov 21-27 A-B-C', () => {
+  const bars = upTo('2026-11-29T20:00Z'), abc = W.findABC(bars, W.swings(bars), NOV());
+  assert.deepEqual(abc.pts.map(p => p.price), [64572.8, 57256.5, 62206.9]);
+  assert.equal(abc.weakC, true);
+});
+
+test('A-B-C finishes about Nov 27', () => {
+  const bars = upTo('2026-11-29T20:00Z'), imp = NOV(), f = W.abcFinish(bars, imp, W.findABC(bars, W.swings(bars), imp));
+  assert.ok(within(f.t, '2026-11-27T08:00Z', '2026-11-28T12:00Z'), new Date(f.t).toISOString());
+  assert.ok(f.close <= 62206.9 - 0.382 * (62206.9 - 57256.5), String(f.close));
+});
+
+test('B is the true low between A and C', () => {
+  // Nov 21-23 (A 60,978, B 58,746, C 64,573) is no A-B-C: the A candle itself dipped to 58,103, under that B
+  const bars = upTo('2026-11-24T12:00Z'), abc = W.findABC(bars, W.swings(bars), NOV());
+  assert.ok(!abc || abc.pts[0].price !== 60978.3, JSON.stringify(abc && abc.pts.map(p => p.price)));
+});
+
+const show = ev => `${ev.type} ${ev.id} ${ev.side} wrong@${ev.wrongIf} at ${new Date(ev.at.t).toISOString().slice(0, 16)}`;
+
+test('event sequence', () => {
+  const { events } = W.waveStep(FIX);
+  console.log(events.map(show).join('\n'));
+  const i = events.findIndex(e => e.type === 'impulse-finished' && e.dir === 'down' && e.wrongIf === 55126.7);
+  assert.ok(i >= 0, 'no impulse-finished for the Nov 4-21 drop');
+  const imp = events[i], j = events.findIndex((e, k) => k > i && e.type === 'abc-finished' && e.id === imp.id);
+  assert.equal(imp.side, 'BUY');
+  assert.ok(within(imp.at.t, '2026-11-21T12:00Z', '2026-11-23T00:00Z'), new Date(imp.at.t).toISOString());
+  assert.ok(j > i, 'no abc-finished after it');
+  const abc = events[j];
+  assert.equal(abc.side, 'SELL'); assert.equal(abc.wrongIf, 62206.9); assert.equal(abc.weakC, true);
+  assert.ok(within(abc.at.t, '2026-11-27T08:00Z', '2026-11-28T12:00Z'), new Date(abc.at.t).toISOString());
+  assert.ok(!events.slice(i + 1, j).some(e => e.id === imp.id && e.type.startsWith('impulse-')));
+});
+
+test('one call equals bar by bar', () => {
+  const once = W.waveStep(FIX).events.map(show);
+  let tracker, stepped = [];
+  for (const b of FIX) { const r = W.waveStep(upTo(new Date(b.ct).toISOString()), tracker); tracker = r.tracker; stepped.push(...r.events.map(show)); }
+  assert.deepEqual(stepped, once);
+});
+
+test('waveStep is idempotent', () => {
+  const { tracker } = W.waveStep(FIX);
+  assert.equal(W.waveStep(FIX, tracker).events.length, 0);
+});
+
+test('ignores the forming bar', () => {
+  const last = FIX.at(-1), now = last.ct, forming = { ...last, t: last.ct, ct: last.ct + H4, h: last.h * 1.2, c: last.c * 1.15 };
+  assert.deepEqual(W.waveStep(FIX.concat(forming), undefined, now), W.waveStep(FIX, undefined, now));
+});
+
+test('expires after 60 bars', () => {
+  const bars = zig([95, 100, 90, 95, 80, 84, 70, 76], 5, 300), flat = bars.at(-1);
+  for (let k = 1; k <= 70; k++) bars.push({ ...flat, o: 76, h: 76, l: 76, c: 76, t: flat.t + k * H4, ct: flat.ct + k * H4 });
+  const { events, tracker } = W.waveStep(bars);
+  assert.deepEqual(events.map(e => e.type), ['impulse-finished', 'impulse-expired']);
+  assert.equal((events[1].at.t - events[0].at.t) / H4, 60);
+  assert.equal(tracker.phase, 'seek');
+});
+
+test('one structure at a time', () => {
+  // A five-wave drop, then a five-wave rise from its low (which a stateless detector would also report), then a fall
+  const runs = [W.waveStep(FIX), W.waveStep(zig([95, 100, 90, 95, 80, 84, 70, 80, 75, 90, 85, 100, 92, 92], 5, 300))];
+  for (const { tracker } of runs) {
+    assert.ok(tracker.recent.length >= 1);
+    for (let k = 1; k < tracker.recent.length; k++) assert.ok(tracker.recent[k].events[0].at.t > tracker.recent[k - 1].endT, `structure ${k} overlaps`);
+  }
 });
