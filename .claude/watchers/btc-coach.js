@@ -372,7 +372,10 @@ async function zone(T, s) {
 async function drawChart(t, s) {
   if (!s.levels) return;
   const d = s.draw ??= {}, hour = Math.floor(t / H) * H;
-  if (d.at !== hour) { d.price = bar((await j(`/fapi/v1/klines?symbol=BTCUSDT&interval=1h&limit=1&endTime=${hour - 1}`))[0]).c; d.at = hour; }
+  if (d.at !== hour) { // the last 3 days of closes let the drawing start the box when price entered it
+    const bars = (await j(`/fapi/v1/klines?symbol=BTCUSDT&interval=1h&limit=72&endTime=${hour - 1}`)).map(bar);
+    d.price = bars.at(-1).c; d.closes = bars.map(b => [b.t, b.c]); d.at = hour;
+  }
   d.status = await syncChart(d, s.levels, d.price, hour);
 }
 
