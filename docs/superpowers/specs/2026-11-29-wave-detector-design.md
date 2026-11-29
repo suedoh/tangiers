@@ -101,6 +101,19 @@ PRACTICE grey; INVALID strikes the label grey. The last 3 structures stay on the
   all four; the learner is told this up front.
 - Output `notes/journal/wave-odds.json`, read by the coach like `setup-odds.json`.
 
+**Result (2026-11-29, data to Nov 29 2026, 12,953 4h bars):** 306 events, 207 trades (5 skipped: entry already past
+target; 2 still open: the Nov 21 and Nov 27 2026 labels). No type earns BUY or SELL; all four read PRACTICE.
+
+| Type | 2021-24 n, mean R after fees | 2025-26 n, +1R first, mean R after fees (95%), before fees |
+| --- | --- | --- |
+| 5 waves down, BUY | 34, -0.02 | 19, 32%, -0.13 (-0.55 to +0.26), -0.09 |
+| 5 waves up, SELL | 46, +0.01 | 22, 18%, -0.52 (-0.86 to -0.16), -0.45 |
+| A-B-C up after a drop, SELL | 22, -0.09 | 13, 38%, -0.31 (-0.91 to +0.35), -0.25 |
+| A-B-C down after a rise, BUY | 34, -0.12 | 17, 53%, -0.24 (-0.78 to +0.36), -0.11 |
+
+Every out-of-sample mean is below zero even before fees, and no type has 30 out-of-sample cases. The textbook reading
+of a finished 4h wave count has not been a winning bet on BTC; the labels are for learning to read the count.
+
 ## Integration
 
 - New pure module `.claude/watchers/wave-detect.js` (swings, counts, finish/invalid checks; no I/O).
