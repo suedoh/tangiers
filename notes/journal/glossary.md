@@ -83,6 +83,29 @@ Examples are from Nov 9-10, 2026, so you can scroll back and see them.
   - **B** - one of those three is missing (often: against the trend). Lower quality.
   - Both are tracked in the journal scorecard so we learn which ones actually work.
 
+## Waves (Elliott Wave, on the 4h chart)
+
+- **Five-wave move** - the textbook shape of a strong move: three pushes with the move (waves 1,
+  3 and 5) and two pauses against it (waves 2 and 4). Three rules: wave 2 never undoes all of
+  wave 1, wave 3 is never the shortest push, and wave 4 stays out of wave 1's range. *Example: the
+  drop from 81,188 (Nov 4) to 55,127 (Nov 21), 2026.*
+- **Wave 1-5** - the numbered legs of a five-wave move, drawn in orange on your chart. Highs are
+  marked from above, lows from below.
+- **A-B-C** - the three-leg move against the five waves that usually comes after them: A goes
+  against the move, B comes back part way, C goes against it again. Drawn in purple. *Example: the
+  bounce from 55,127 to 64,573 (A, Nov 23), back to 57,257 (B, Nov 25), up to 62,207 (C, Nov 27).*
+- **Weak C** - a C that stops short of where A ended: the A-B-C is running out of steam. *Example:
+  C topped at 62,207 on Nov 27, under A's 64,573.*
+- **Finished** - the coach calls a wave move finished when a 4h candle closes back at least 38% of
+  the last leg (wave 5, or C) without a new high or low.
+- **Wrong if** - the price that proves the count wrong: a 4h close past the end of wave 5 (or of
+  C). The dotted line on your chart marks it; if it happens, the label turns grey: INVALID.
+- **Found late** - a wave move that finished while the coach was off. It is told once so you can
+  look at it, but it is not scored.
+- **Wave labels are PRACTICE** - on BTC 2021-2026, none of the four wave labels (BUY after five
+  waves down, SELL after five waves up, and the two after an A-B-C) made money after fees, so
+  they read PRACTICE: learn to read the count, don't bet on it.
+
 ## Time
 
 - **US morning** - 8:30 AM EST (US economic data) and 9:30 AM (stock market open). Big moves

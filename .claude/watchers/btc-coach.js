@@ -14,15 +14,21 @@
 //                 notes/journal/btc-alerts.json and scored (RESULT).
 //   PASSED      - 1h setups that formed but paid less than they risked, listed in one line on the next map.
 //   HEADS-UP    - 5 minutes before a 1h close that is about to change the map or complete a setup.
+//   WAVES       - at a 4h close, a five-wave move or the A-B-C after it finished on the 4h chart (wave-detect.js), or a
+//                 count failed. Drawn on the learner's chart; the label reads BUY or SELL only when its measured record
+//                 (notes/journal/wave-odds.json, scripts/research/wave-odds-test.js) earns it, else PRACTICE. Logged to
+//                 notes/journal/btc-waves.json and scored (RESULT WAVES). Found while the coach was off: "found late".
 // Each message is printed for the caller to relay; the watcher then exits so the caller can restart it (missed 1h and
 // 15m closes from the last few minutes are caught up on restart).
-// Run from the repo root: node .claude/watchers/btc-coach.js   (--map prints the market map now;
+// Run from the repo root: node .claude/watchers/btc-coach.js   (--map prints the market map now; --waves the newest
+//   4h wave structure;
 //   --replay <fromMs> <toMs> walks the 1h closes in between and prints what it would have said, without logging.
 //   Replay uses today's key levels, so a level made later in the day can show up early.)
 const fs = require('fs');
 const path = require('path');
 const { keyLevels, rawLevels, mergeLevels, trend } = require(path.join(__dirname, 'entry-check.js'));
-const { syncChart } = require(path.join(__dirname, 'chart-draw.js'));
+const { syncChart, syncWaves, exactTimes } = require(path.join(__dirname, 'chart-draw.js'));
+const W = require(path.join(__dirname, 'wave-detect.js'));
 
 const MIN = 60_000, M5 = 300_000, M15 = 900_000, H = 3_600_000, H4 = 4 * H, DAY = 24 * H;
 const MOVED_NEAR = 0.03; // the map tells of moved lines within 3% of price; further out they are not on the learner's chart
@@ -35,6 +41,9 @@ const ROOT = path.resolve(__dirname, '..', '..');
 const STATE = path.join(__dirname, 'btc-coach-state.json');
 const ALERTS = path.join(ROOT, 'notes', 'journal', 'btc-alerts.json');
 const ODDS = path.join(ROOT, 'notes', 'journal', 'setup-odds.json');
+const WAVE_LOG = path.join(ROOT, 'notes', 'journal', 'btc-waves.json');
+const WAVE_ODDS = path.join(ROOT, 'notes', 'journal', 'wave-odds.json');
+const WAVE_LIMIT = 10 * DAY; // the time limit the wave labels were measured with
 const BOOK = path.join(ROOT, 'data', 'orderbook');
 const REPLAY = process.argv.includes('--replay');
 
@@ -42,6 +51,8 @@ const j = u => fetch('https://fapi.binance.com' + u).then(r => { if (!r.ok) thro
 const fmt = n => Math.round(n).toLocaleString('en-US');
 const signed = (x, d = 0) => `${x >= 0 ? '+' : ''}${d ? x.toFixed(d) : fmt(x)}`;
 const est = t => new Date(t).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }) + ' EST';
+const estDay = t => new Date(t).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + ' EST';
+const estDate = t => new Date(t).toLocaleDateString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric' });
 const estHour = t => +new Date(t).toLocaleString('en-US', { timeZone: 'America/New_York', hour: 'numeric', hour12: false }) % 24;
 const list = a => a.length < 3 ? a.join(' and ') : `${a.slice(0, -1).join(', ')} and ${a.at(-1)}`;
 const bar = x => ({ t: +x[0], o: +x[1], h: +x[2], l: +x[3], c: +x[4], v: +x[5], d: 2 * +x[9] - +x[5], ct: +x[6] + 1 });
@@ -86,19 +97,19 @@ function tape(t0, t1) {
 }
 
 // ── Measured records (both periods pooled; the last two years shown on their own) ─────────────────────────────────────
-function cell(tf, fam, filter) {
-  const c = loadJSON(ODDS, null)?.cells?.find(x => x.tf === tf && x.fam === fam && x.filter === filter);
-  if (!c?.is?.n || !c?.oos?.n) return null;
+function pooled(c) {
+  if (!c?.is?.n || !c?.oos?.n || c.is.meanR == null || c.oos.meanR == null) return null;
   const n = c.is.n + c.oos.n, w = k => (c.is[k] * c.is.n + c.oos[k] * c.oos.n) / n;
   return { n, oneR: w('oneR'), win: w('win'), meanR: w('meanR'), grossR: w('grossR'), oos: c.oos };
 }
-function record(tf, fam, grade) {
-  const r = cell(tf, fam, grade);
+const cell = (tf, fam, filter) => pooled(loadJSON(ODDS, null)?.cells?.find(x => x.tf === tf && x.fam === fam && x.filter === filter));
+function recordText(what, r) {
   if (!r) return 'Record: not measured yet.';
-  return `Record (Grade ${grade} ${fam}s on the ${tf} chart, BTC 2021-2026, ${r.n} past cases): 1R your way came before 1R against ${Math.round(r.oneR * 100)} times out of 100 ` +
+  return `Record (${what}, BTC 2021-2026, ${r.n} past cases): 1R your way came before 1R against ${Math.round(r.oneR * 100)} times out of 100 ` +
     `(a coin flip is 50); the target was reached ${Math.round(r.win * 100)} out of 100; average ${signed(r.meanR, 2)}R after fees, ${signed(r.grossR, 2)}R before them` +
     `${r.meanR < 0 ? ', so on average it LOST money' : ''}. Last 2 years alone: ${r.oos.n} cases, ${Math.round(r.oos.oneR * 100)} of 100, ${signed(r.oos.meanR, 2)}R.`;
 }
+const record = (tf, fam, grade) => recordText(`Grade ${grade} ${fam}s on the ${tf} chart`, cell(tf, fam, grade));
 
 // ── Market data, live or as of a past time (replay) ───────────────────────────────────────────────────────────────
 async function market(AT) {
@@ -241,19 +252,21 @@ function alertMessage(st, m, c, T, id, tf) {
 const logAlert = (alerts, id, T, tf, st, grade) => alerts.push({ id, t: T, tf, fam: st.fam, also: st.also, grade, side: st.long ? 'long' : 'short', level: st.L, levelName: st.name,
   entry: st.entry, stop: st.stop, target: st.tgt, targetName: st.tgtName, rr: st.rr, status: 'open', source: 'coach' });
 
-// ── Scoring: walk the 5m candles after each open setup (stop first, the same time limits as the backtest) ───────────
-async function resolve(alerts, now) {
-  const done = [];
+// ── Scoring: walk the candles after each open setup (stop first, the same candles and time limits as the backtest) ──
+// Setups walk 5m candles; wave labels (10-day limit) walk 1h candles, as wave-odds-test.js measured them
+async function resolve(alerts, now, interval = '5m') {
+  const done = [], step = interval === '1h' ? H : M5;
   for (const a of alerts.filter(x => x.status === 'open')) {
-    const long = a.side === 'long', risk = Math.abs(a.entry - a.stop), limit = a.tf === '15m' ? TIME_STOP['15m'] : TIME_STOP['1h'];
-    for (const x of await j(`/fapi/v1/klines?symbol=BTCUSDT&interval=5m&startTime=${a.t}&limit=1000`)) {
+    const long = a.side === 'long' || a.side === 'BUY', risk = Math.abs(a.entry - a.stop);
+    const limit = a.limit ?? (a.tf === '15m' ? TIME_STOP['15m'] : TIME_STOP['1h']);
+    for (const x of await j(`/fapi/v1/klines?symbol=BTCUSDT&interval=${interval}&startTime=${a.t}&limit=1000`)) {
       const t = +x[0], hi = +x[2], lo = +x[3], c = +x[4];
-      if (t + M5 > now) break;
+      if (t + step > now) break;
       const hitStop = long ? lo <= a.stop : hi >= a.stop, hitTgt = long ? hi >= a.target : lo <= a.target;
-      if (!hitStop && !hitTgt && t + M5 < a.t + limit) continue;
+      if (!hitStop && !hitTgt && t + step < a.t + limit) continue;
       a.exit = hitStop ? a.stop : hitTgt ? a.target : c;
       a.status = hitStop ? 'stop' : hitTgt ? 'target' : 'time';
-      a.exitT = t + M5;
+      a.exitT = t + step;
       a.grossR = (long ? a.exit - a.entry : a.entry - a.exit) / risk;
       a.netR = a.grossR - a.entry * COST / risk;
       done.push(a); break;
@@ -265,6 +278,101 @@ function score(alerts) {
   const closed = alerts.filter(a => a.status !== 'open');
   const by = g => { const x = closed.filter(a => (a.grade || 'A') === g); const w = x.filter(a => a.netR > 0).length; return `Grade ${g}: ${x.length} closed, ${w} won, ${signed(x.reduce((s, a) => s + a.netR, 0), 1)}R`; };
   return `${by('A')}; ${by('B')}; ${alerts.length - closed.length} open`;
+}
+
+// ── Waves: the 4h Elliott Wave detector (wave-detect.js), checked at each 4h close ─────────────────────────────────
+// What is measured is what is shown: the same module walked BTC 2021-2026 in wave-odds-test.js, and each label is the
+// same practice trade (entry at the close, stop just past "wrong if", the textbook target, 10 days, 1h candles)
+const waveCells = () => loadJSON(WAVE_ODDS, null)?.cells || [];
+const waveType = ev => ev.type === 'impulse-finished' ? `impulse-${ev.dir}` : `abc-after-${ev.dir}`;
+const WAVE_NAME = { 'impulse-down': 'five-wave drops', 'impulse-up': 'five-wave rises',
+  'abc-after-down': 'A-B-C bounces after a five-wave drop', 'abc-after-up': 'A-B-C pullbacks after a five-wave rise' };
+const waveCell = (ev, cells) => cells.find(c => c.type === waveType(ev));
+const waveLabel = (ev, cells) => waveCell(ev, cells)?.label === ev.side ? ev.side : `PRACTICE: ${ev.side}`;
+function wavePlan(ev) {
+  const long = ev.side === 'BUY', entry = ev.at.close, stop = ev.wrongIf * (long ? 1 - PAD : 1 + PAD);
+  const p0 = ev.imp[0].price, p5 = ev.imp[5].price, target = ev.type === 'impulse-finished' ? p5 + 0.5 * (p0 - p5) : p5;
+  const risk = Math.abs(entry - stop), reward = long ? target - entry : entry - target;
+  return { long, entry, stop, target, risk, reward, winR: (reward - entry * COST) / risk };
+}
+// The words for one structure: in a drop the impulse falls and its A-B-C bounces; in a rise the reverse
+function waveWords(ev) {
+  const down = ev.dir === 'down', imp = ev.type.startsWith('impulse');
+  return { down, imp, hi: down ? 'high' : 'low', lo: down ? 'low' : 'high', dir: down ? 'down' : 'up',
+    title: imp ? `FIVE WAVES ${down ? 'DOWN' : 'UP'}` : `the A-B-C ${down ? 'BOUNCE' : 'PULLBACK'} after the five waves ${down ? 'down' : 'up'}`,
+    next: imp ? (down ? "the sellers' move is done; a 3-wave bounce (A-B-C) should follow" : "the buyers' move is done; a 3-wave pullback (A-B-C) should follow")
+      : down ? 'the bounce is over; the drop should resume' : 'the pullback is over; the rise should resume',
+    nextShort: imp ? `a 3-wave ${down ? 'bounce' : 'pullback'} next` : `the ${down ? 'drop' : 'rise'} resumes`,
+    under: ev.side === 'BUY' ? 'under' : 'over' };
+}
+const ptText = p => `${fmt(p.price)} (${estDate(p.x ?? p.t)})`; // x: the exact 5m time of the extreme, when known
+const shortOfA = ev => `stopped short of A's ${fmt(ev.abc[0].price)}`;
+
+// A finished five-wave move or A-B-C: what finished, the waves, what next, wrong if, the record, the label
+function waveMessage(ev, T, cells, id) {
+  const w = waveWords(ev), p = wavePlan(ev), label = waveLabel(ev, cells), [fall, back] = w.down ? ['fell', 'bounced'] : ['rose', 'pulled back'];
+  const P = ev.imp, last = w.imp ? P[5] : ev.abc[2], prev = w.imp ? P[4] : ev.abc[1];
+  const came = Math.round(Math.abs(ev.at.close - last.price) / Math.abs(prev.price - last.price) * 100);
+  const waves = w.imp
+    ? `1) ${fall} from ${ptText(P[0])} to ${ptText(P[1])}; 2) ${back} to ${ptText(P[2])}; 3) ${fall} to ${ptText(P[3])}; 4) ${back} to ${ptText(P[4])}; 5) ${fall} to ${ptText(P[5])}, the ${w.lo}.`
+    : `A ${w.down ? 'rose' : 'fell'} from ${ptText(P[5])} to ${ptText(ev.abc[0])}; B ${w.down ? 'fell back' : 'bounced back'} to ${ptText(ev.abc[1])}; C ${w.down ? 'rose' : 'fell'} to ${ptText(ev.abc[2])}.` +
+      (ev.weakC ? ` C ${shortOfA(ev)}: a "weak C", a sign the ${w.down ? 'bounce ran out of buyers' : 'pullback ran out of sellers'}.` : '');
+  const what = `${label}${id ? ` (#${id})` : ''}`;
+  const intro = label === ev.side ? 'a practice trade' : `the record has not earned a real ${ev.side}, so watch it to learn. A practice trade`;
+  return [
+    `WAVES ${est(T)}: ${w.title} finished on the 4h chart (the candle that closed at ${estDay(T)}). Look at: your 4h chart, where the waves are drawn.`,
+    `The waves: ${waves} The close at ${fmt(ev.at.close)} has come back ${came}% of ${w.imp ? 'wave 5' : 'C'}: 38% or more is how the count says ${w.imp ? 'wave 5' : 'C'} is done.`,
+    `What the textbook expects next: ${w.next}.`,
+    `Wrong if: a 4h candle closes ${w.under} ${fmt(ev.wrongIf)} (${w.imp ? `the wave-5 ${w.lo}` : `C's ${w.hi}`}).`,
+    recordText(`finished ${WAVE_NAME[waveType(ev)]} on the 4h chart`, pooled(waveCell(ev, cells))),
+    p.reward <= 0 ? `${what}: no practice trade, price is already past the textbook target (${fmt(p.target)}).`
+      : `${what}: ${intro} ${p.long ? 'buys' : 'sells'} at ${fmt(p.entry)} (this close), ` +
+        `stop ${fmt(p.stop)} (1R = ${fmt(p.risk)} dollars), target ${fmt(p.target)} (${w.imp ? 'half the five-wave move back' : `back to the wave-5 ${w.lo}`}): about ${signed(p.winR, 1)}R after fees if it gets there.`,
+  ];
+}
+// A count that failed (closed past its "wrong if") or ran out of time
+function waveLine(ev, T) {
+  const w = waveWords(ev), tail = 'It stays on your chart, greyed as INVALID: seeing a count fail is part of learning.';
+  if (ev.type === 'impulse-invalid') return `WAVES ${est(T)}: the five waves ${w.dir} count is WRONG: the 4h closed ${w.under} its wave-5 ${w.lo} ${fmt(ev.wrongIf)} (at ${fmt(ev.at.close)}). ${tail}`;
+  if (ev.type === 'abc-invalid') return `WAVES ${est(T)}: the A-B-C count is WRONG: the 4h closed ${w.under} C's ${w.hi} ${fmt(ev.wrongIf)} (at ${fmt(ev.at.close)}). ${tail}`;
+  return `WAVES ${est(T)}: 10 days passed with no A-B-C after the five waves ${w.dir}; the coach stops following that count (it stays on your chart).`;
+}
+// Events that happened while the coach was off: the newest structure only, once, not scored
+function lateMessage(st, events, T, cells) {
+  const lines = events.map(ev => {
+    const w = waveWords(ev), r = pooled(waveCell(ev, cells));
+    if (ev.type.endsWith('-finished')) {
+      const point = w.imp ? `wave 5 ${w.lo} ${fmt(ev.wrongIf)}` : `C ${w.hi} ${fmt(ev.wrongIf)}${ev.weakC ? `, a weak C: it ${shortOfA(ev)}` : ''}`;
+      const measured = r ? `measured: ${r.n} past cases, ${signed(r.meanR, 2)}R on average after fees${r.meanR < 0 ? ', it lost money' : ''}` : 'not measured yet';
+      return `- ${estDay(ev.at.ct)}: ${w.title} finished (${point}). Textbook: ${w.nextShort}. Wrong if a 4h close ${w.under} ${fmt(ev.wrongIf)}. ${waveLabel(ev, cells)} (${measured}).`;
+    }
+    if (ev.type.endsWith('-invalid')) return `- ${estDay(ev.at.ct)}: the count went WRONG: a 4h close ${w.under} ${fmt(ev.wrongIf)} (at ${fmt(ev.at.close)}). Greyed as INVALID on your chart.`;
+    return `- ${estDay(ev.at.ct)}: 10 days with no A-B-C; the coach stopped following it.`;
+  });
+  return [`WAVES (found late) ${est(T)}: the coach was not watching when these happened, so they are not scored. On your 4h chart:`, ...lines];
+}
+// At the 4h close T: walk the closed 4h candles the tracker has not seen. Events on T are news (logged and scored when
+// waveLog is given); earlier ones were missed while the coach was off, and only the newest structure's are told, late
+async function waves(T, s, waveLog, { late = false } = {}) {
+  const bars = (await j(`/fapi/v1/klines?symbol=BTCUSDT&interval=4h&limit=600&endTime=${T - 1}`)).map(bar);
+  const { tracker, events } = W.waveStep(bars, s.wave, T), cells = waveCells(), out = [];
+  s.wave = tracker;
+  try { await exactTimes(tracker.recent, (s.waves ??= {}).exact ??= {}); } catch { /* dates fall back to the 4h candle */ }
+  const fresh = late ? [] : events.filter(e => e.at.ct === T), newest = tracker.recent.at(-1);
+  const missed = events.filter(e => !fresh.includes(e) && e.id === newest?.id);
+  if (missed.length) out.push(...lateMessage(newest, missed, T, cells));
+  for (const ev of fresh) {
+    if (!ev.type.endsWith('-finished')) { out.push(waveLine(ev, T)); continue; }
+    const p = wavePlan(ev), id = waveLog && p.reward > 0 ? (waveLog.at(-1)?.id || 0) + 1 : null;
+    if (id) waveLog.push({ id, structure: ev.id, type: waveType(ev), side: ev.side, label: waveLabel(ev, cells), t: T,
+      entry: p.entry, stop: p.stop, target: p.target, limit: WAVE_LIMIT, status: 'open' });
+    out.push(...waveMessage(ev, T, cells, id));
+  }
+  return out;
+}
+function waveScore(log) {
+  const closed = log.filter(a => a.status !== 'open'), won = closed.filter(a => a.netR > 0).length;
+  return `${closed.length} closed, ${won} won, ${signed(closed.reduce((x, a) => x + a.netR, 0), 1)}R; ${log.length - closed.length} open`;
 }
 
 // ── The day's lines: fixed from one daily close (7 PM EST) to the next, then refreshed; the next map says what moved ──
@@ -285,7 +393,7 @@ async function loadLevels(T, s) {
 }
 
 // ── The 1h close at T, or the heads-up 5 minutes before it (T = 5 minutes before the close) ──────────────────────────
-async function step(T, s, alerts, { headsUp = false } = {}) {
+async function step(T, s, alerts, { headsUp = false, waveLog = null } = {}) {
   const out = [];
   await loadLevels(T, s);
   const levels = s.levels;
@@ -306,7 +414,14 @@ async function step(T, s, alerts, { headsUp = false } = {}) {
   if (!c || c.ct !== T) return out;
   if (!REPLAY) for (const a of await resolve(alerts, T))
     out.push(`RESULT #${a.id} (${a.tf === '15m' ? '15m' : '1h'} Grade ${a.grade || 'A'} ${a.side === 'short' ? 'SELL' : 'BUY'} from ${est(a.t)} at ${fmt(a.entry)}): ${a.status === 'target' ? 'TARGET hit' : a.status === 'stop' ? 'STOP hit' : 'time limit'} at ${est(a.exitT)} (${fmt(a.exit)}), ${signed(a.netR, 1)}R after fees. Scorecard: ${score(alerts)}.`);
-  if (Math.round(T / H) % 4 === 0) out.push(...mapMessage(m, levels, T, s));
+  if (waveLog) for (const a of await resolve(waveLog, T, '1h'))
+    out.push(`RESULT WAVES #${a.id} (${a.label} from ${estDay(a.t)} at ${fmt(a.entry)}): ${a.status === 'target' ? 'TARGET hit' : a.status === 'stop' ? 'STOP hit' : 'time limit (10 days)'} ` +
+      `at ${estDay(a.exitT)} (${fmt(a.exit)}), ${signed(a.netR, 1)}R after fees. Wave scorecard: ${waveScore(waveLog)}.`);
+  if (Math.round(T / H) % 4 === 0) {
+    out.push(...mapMessage(m, levels, T, s));
+    // A failed fetch is caught up at the next 4h close (the tracker walks every candle it has not seen), told late
+    try { out.push(...await waves(T, s, waveLog)); } catch { /* network */ }
+  }
   out.push(...changes(m, levels, s, T));
   for (const st of setups(m.h1, m.h1.length - 1, levels, '1h')) {
     const ck = `1h:${st.long}:${Math.round(st.L)}`;
@@ -385,6 +500,11 @@ async function main() {
     console.log(mapMessage(await market(T), await keyLevels(), T).join('\n'));
     return;
   }
+  if (process.argv.includes('--waves')) { // the newest 4h wave structure, as a first live run tells it; no log, no drawing
+    const out = await waves(Math.floor(Date.now() / H4) * H4, {}, null, { late: true });
+    console.log(out.length ? out.join('\n') : 'WAVES: no finished 4h wave structure in the last 600 4h candles.');
+    return;
+  }
   if (REPLAY) {
     const i = process.argv.indexOf('--replay'), from = +process.argv[i + 1], to = +process.argv[i + 2], s = {}, alerts = [];
     for (let T = Math.ceil(from / M15) * M15; T <= Math.min(to, Date.now() - 20_000); T += M15) { // a future T would read the forming candle as closed
@@ -398,17 +518,21 @@ async function main() {
     return;
   }
   // Live: wake 20s after every minute. Closes missed while the caller was relaying (up to 5 minutes) are caught up first
-  const s = loadJSON(STATE, {}), alerts = loadJSON(ALERTS, []);
+  const s = loadJSON(STATE, {}), alerts = loadJSON(ALERTS, []), waveLog = loadJSON(WAVE_LOG, []);
   const tick = async (t, live) => {
     const min = new Date(t).getUTCMinutes(), out = [];
     if (live && min === 55) out.push(...await step(t, s, alerts, { headsUp: true }));
-    if (min === 0) out.push(...await step(t, s, alerts));
+    if (min === 0) out.push(...await step(t, s, alerts, { waveLog }));
     if (min % 15 === 0) out.push(...await step15(t, s, alerts));
     if (live) out.push(...await zone(t, s));
+    // A first run starts the wave tracker at the last 4h close: what it finds there was missed, so it is told late
+    if (!s.wave) try { out.push(...await waves(Math.floor(t / H4) * H4, s, null, { late: true })); } catch { /* next minute */ }
     if (live) try { await drawChart(t, s); } catch (e) { s.draw.status = `failed: ${e.message}`; }
+    if (live && s.wave) try { (s.waves ??= {}).status = await syncWaves(s.waves, s.wave.recent, waveCells()); } catch (e) { s.waves.status = `failed: ${e.message}`; }
     s.lastTick = t;
     fs.writeFileSync(STATE, JSON.stringify(s));
     fs.mkdirSync(path.dirname(ALERTS), { recursive: true }); fs.writeFileSync(ALERTS, JSON.stringify(alerts, null, 2));
+    fs.writeFileSync(WAVE_LOG, JSON.stringify(waveLog, null, 2));
     return out;
   };
   const now = Math.floor(Date.now() / MIN) * MIN, missed = [];
@@ -429,4 +553,4 @@ async function main() {
   loop();
 }
 if (require.main === module) main().catch(e => { console.log('FAILED:', e.message); process.exit(1); });
-module.exports = { mapMessage, market, loadLevels };
+module.exports = { mapMessage, market, loadLevels, resolve, waveMessage, waveLine, lateMessage };

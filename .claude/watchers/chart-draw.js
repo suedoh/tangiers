@@ -226,4 +226,4 @@ async function syncWaves(ws, structures, cells) {
   }
 }
 
-module.exports = { syncChart, layout, layoutWaves, syncWaves, minutes };
+module.exports = { syncChart, layout, layoutWaves, syncWaves, exactTimes, minutes };

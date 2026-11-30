@@ -170,3 +170,57 @@ test('reads the chart timeframe in minutes', () => {
   const { minutes } = require(path.join(__dirname, '..', '.claude', 'watchers', 'chart-draw.js'));
   assert.deepEqual(['15', '60', '240', 'D', '1D', 'W'].map(minutes), [15, 60, 240, 1440, 1440, 10080]);
 });
+
+// ── The coach's WAVES messages (pure: the coach passes in wave-odds.json's cells) ────────────────────────────────────
+const coach = require(path.join(__dirname, '..', '.claude', 'watchers', 'btc-coach.js'));
+const CELLS = require(path.join(__dirname, '..', 'notes', 'journal', 'wave-odds.json')).cells;
+const NOV_S = () => W.waveStep(FIX).tracker.recent.at(-1);
+
+test('WAVES message for the finished five waves down', () => {
+  const [imp] = NOV_S().events, m = coach.waveMessage(imp, imp.at.ct, CELLS, 7);
+  assert.equal(m[0], 'WAVES 3:00 PM EST: FIVE WAVES DOWN finished on the 4h chart (the candle that closed at Nov 21, 3:00 PM EST). Look at: your 4h chart, where the waves are drawn.');
+  assert.equal(m[1], 'The waves: 1) fell from 81,188 (Nov 4) to 72,691 (Nov 10); 2) bounced to 74,771 (Nov 11); 3) fell to 61,956 (Nov 14); ' +
+    '4) bounced to 66,093 (Nov 15); 5) fell to 55,127 (Nov 20), the low. The close at 60,325 has come back 47% of wave 5: 38% or more is how the count says wave 5 is done.');
+  assert.equal(m[2], "What the textbook expects next: the sellers' move is done; a 3-wave bounce (A-B-C) should follow.");
+  assert.equal(m[3], 'Wrong if: a 4h candle closes under 55,127 (the wave-5 low).');
+  assert.match(m[4], /^Record \(finished five-wave drops on the 4h chart, BTC 2021-2026, 53 past cases\): .*LOST money\. Last 2 years alone: 19 cases, 32 of 100, -0\.13R\.$/);
+  assert.equal(m[5], 'PRACTICE: BUY (#7): the record has not earned a real BUY, so watch it to learn. A practice trade buys at 60,325 (this close), ' +
+    'stop 55,099 (1R = 5,226 dollars), target 68,157 (half the five-wave move back): about +1.5R after fees if it gets there.');
+  // BUY only when the measured record earns it; no number when it is not logged (replay)
+  const earned = coach.waveMessage(imp, imp.at.ct, [{ ...CELLS[0], label: 'BUY' }], null);
+  assert.match(earned.at(-1), /^BUY: a practice trade buys at 60,325/);
+  // A point's exact 5m time wins over its 4h candle: the low came at 1:15 AM EST Nov 21, in the candle that opened Nov 20
+  const P = imp.imp.map((p, k) => k === 5 ? { ...p, x: Date.parse('2026-11-21T06:15Z') } : p);
+  assert.match(coach.waveMessage({ ...imp, imp: P }, imp.at.ct, CELLS, 7)[1], /5\) fell to 55,127 \(Nov 21\), the low\./);
+});
+
+test('WAVES message for the A-B-C bounce calls out the weak C', () => {
+  const [, abc] = NOV_S().events, m = coach.waveMessage(abc, abc.at.ct, CELLS, 8);
+  assert.equal(m[0], 'WAVES 7:00 PM EST: the A-B-C BOUNCE after the five waves down finished on the 4h chart (the candle that closed at Nov 27, 7:00 PM EST). Look at: your 4h chart, where the waves are drawn.');
+  assert.equal(m[1], 'The waves: A rose from 55,127 (Nov 20) to 64,573 (Nov 23); B fell back to 57,257 (Nov 25); C rose to 62,207 (Nov 27). ' +
+    'C stopped short of A\'s 64,573: a "weak C", a sign the bounce ran out of buyers. The close at 59,893 has come back 47% of C: 38% or more is how the count says C is done.');
+  assert.equal(m[2], 'What the textbook expects next: the bounce is over; the drop should resume.');
+  assert.equal(m[3], "Wrong if: a 4h candle closes over 62,207 (C's high).");
+  assert.match(m[4], /^Record \(finished A-B-C bounces after a five-wave drop on the 4h chart, BTC 2021-2026, 35 past cases\)/);
+  assert.match(m[5], /^PRACTICE: SELL \(#8\): .* sells at 59,893 \(this close\), stop 62,238 \(1R = 2,345 dollars\), target 55,127 \(back to the wave-5 low\): about \+2\.0R/);
+});
+
+test('found-late WAVES names the EST candle of each event of the newest structure, in one message', () => {
+  const s = NOV_S(), m = coach.lateMessage(s, s.events, Date.parse('2026-11-29T20:00Z'), CELLS);
+  assert.equal(m.length, 3);
+  assert.equal(m[0], 'WAVES (found late) 3:00 PM EST: the coach was not watching when these happened, so they are not scored. On your 4h chart:');
+  assert.equal(m[1], '- Nov 21, 3:00 PM EST: FIVE WAVES DOWN finished (wave 5 low 55,127). Textbook: a 3-wave bounce next. ' +
+    'Wrong if a 4h close under 55,127. PRACTICE: BUY (measured: 53 past cases, -0.06R on average after fees, it lost money).');
+  assert.equal(m[2], "- Nov 27, 7:00 PM EST: the A-B-C BOUNCE after the five waves down finished (C high 62,207, a weak C: it stopped short of A's 64,573). " +
+    'Textbook: the drop resumes. Wrong if a 4h close over 62,207. PRACTICE: SELL (measured: 35 past cases, -0.17R on average after fees, it lost money).');
+});
+
+test('a failed or retired count gets one short WAVES line', () => {
+  const [imp, abc] = NOV_S().events, T = Date.parse('2026-11-29T20:00Z'), at = { ...imp.at, close: 55000 };
+  assert.equal(coach.waveLine({ ...imp, type: 'impulse-invalid', at }, T),
+    'WAVES 3:00 PM EST: the five waves down count is WRONG: the 4h closed under its wave-5 low 55,127 (at 55,000). It stays on your chart, greyed as INVALID: seeing a count fail is part of learning.');
+  assert.equal(coach.waveLine({ ...abc, type: 'abc-invalid', at: { ...abc.at, close: 62500 } }, T),
+    "WAVES 3:00 PM EST: the A-B-C count is WRONG: the 4h closed over C's high 62,207 (at 62,500). It stays on your chart, greyed as INVALID: seeing a count fail is part of learning.");
+  assert.equal(coach.waveLine({ ...imp, type: 'impulse-expired' }, T),
+    'WAVES 3:00 PM EST: 10 days passed with no A-B-C after the five waves down; the coach stops following that count (it stays on your chart).');
+});
