@@ -137,3 +137,36 @@ test('one structure at a time', () => {
     for (let k = 1; k < tracker.recent.length; k++) assert.ok(tracker.recent[k].events[0].at.t > tracker.recent[k - 1].endT, `structure ${k} overlaps`);
   }
 });
+
+// ── Drawing (pure layout; no CDP here) ───────────────────────────────────────────────────────────────────────────────
+const { layoutWaves } = require(path.join(__dirname, '..', '.claude', 'watchers', 'chart-draw.js'));
+
+test('layoutWaves draws the Nov count', () => {
+  const s = W.waveStep(FIX).tracker.recent.at(-1), shapes = layoutWaves([s], []);
+  const lines = shapes.filter(x => x.type === 'line'), marks = Object.fromEntries(shapes.filter(x => x.type === 'mark').map(m => [m.text, m]));
+  assert.equal(lines.filter(x => x.color === '#ff9800').length, 5);
+  assert.equal(lines.filter(x => x.color === '#e040fb').length, 3);
+  // In a drop the wave ends alternate low, high, ...; highs are marked from above, lows from below
+  assert.deepEqual(['1', '2', '3', '4', '5', 'A', 'B', 'C'].map(t => marks[t]?.above), [false, true, false, true, false, true, false, true]);
+  assert.equal(marks['5'].price, 55126.7);
+  // Each learning label is a dotted two-day level at its "wrong if" price (the wave-5 or C extreme) that ends 8 hours
+  // before that point, with the text on the far side of the level (a BUY's under its floor, a SELL's over its ceiling).
+  // The wave leaves that space empty, and the text ends next to the point, so it shows in full the moment it is drawn
+  const [imp] = s.events, sec = ms => Math.floor(ms / 1000), levels = shapes.filter(x => x.type === 'level');
+  const buy = levels.find(x => x.text === 'PRACTICE: BUY\nwrong under 55,127'), sell = levels.find(x => x.text === 'PRACTICE: SELL\nwrong over 62,207');
+  const end5 = sec(s.imp[5].t) - 8 * 3600, endC = sec(s.abc[2].t) - 8 * 3600;
+  assert.deepEqual([buy.color, buy.from, buy.to, buy.above],
+    ['#9598a1', { time: end5 - 2 * 86400, price: 55126.7 }, { time: end5, price: 55126.7 }, false]);
+  assert.deepEqual([sell.color, sell.to, sell.above], ['#9598a1', { time: endC, price: 62206.9 }, true]);
+  // A failed count keeps its label in place, greyed as INVALID
+  const failed = { ...s, abc: null, events: [imp, { ...imp, type: 'impulse-invalid' }] };
+  const m = layoutWaves([failed], []).find(x => x.type === 'level' && x.to.time === end5 && x.to.price === 55126.7);
+  assert.deepEqual([m.text, m.color], ['INVALID', '#9598a1']);
+  // BUY in green only when the measured record earns it
+  assert.ok(layoutWaves([s], [{ type: 'impulse-down', label: 'BUY' }]).some(x => x.text === 'BUY\nwrong under 55,127' && x.color === '#22ab94'));
+});
+
+test('reads the chart timeframe in minutes', () => {
+  const { minutes } = require(path.join(__dirname, '..', '.claude', 'watchers', 'chart-draw.js'));
+  assert.deepEqual(['15', '60', '240', 'D', '1D', 'W'].map(minutes), [15, 60, 240, 1440, 1440, 10080]);
+});

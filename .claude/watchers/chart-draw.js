@@ -130,4 +130,100 @@ async function syncChart(s, levels, price, T) {
   }
 }
 
-module.exports = { syncChart, layout };
+// ── 4h wave counts (wave-detect.js), a second shape set with its own ids in s.waves ─────────────────────────────────
+// Each turning point gets an arrow marker: TradingView draws its arrow and text a fixed number of pixels from the
+// point, so they stay on the candle tip at any zoom. Text shapes, used for the hand-drawn Nov 29 count, sit at a price
+// offset that drifts off the point as the chart zooms (checked by screenshots at three zoom levels on 1h and 4h).
+// TradingView keeps a shape's time snapped to the chart's timeframe when it was drawn, so points carry the exact 5m
+// time of their extreme (x) and a drawing made on a coarser chart is redrawn once the chart is finer, down to 15m.
+// A learning label is a dotted level at its "wrong if" price (the wave-5 or C extreme) ending just before that point, with
+// the text on the far side: the wave leaves that space empty, and the text shows in full the moment it is drawn. Checked
+// against a marker at the confirming candle (overprinted the 1h candles), a level from the confirming candle (cut off by
+// the chart's right edge when new) and text stacked under the point (fell off the bottom of the chart).
+const STYLE_WAVES = 1;
+const ORANGE = '#ff9800', PURPLE = '#e040fb', GREY = '#9598a1', FINEST = 15;
+const HAND_DRAWN = ['hAyBWx', 'RLLXvL', '8uamII', 'toUxOW', 'qCB0jZ', 'UHzhWz', '2q4Gfq', 'uAPX9R', 'hfmlY9', 'SICIbn',
+  'LHRKQU', 'Pd9tj6', 'iJQngl', 'g5nSA2', 'mMPkRO', 'Om7RQl']; // the waves drawn by hand on Nov 29, replaced by these
+
+// Lines between the turning points, 1-5 and A-B-C marks (highs from above, lows from below), and one learning label
+// per finish, at the price that would prove it wrong: BUY or SELL only when wave-odds.json's measured record earns it,
+// else PRACTICE; a count that failed keeps its label in place, greyed as INVALID
+function layoutWaves(structures, cells) {
+  const sec = ms => Math.floor(ms / 1000), shapes = [];
+  for (const s of structures) {
+    const u = s.dir === 'down' ? 1 : -1, pts = [...s.imp, ...(s.abc || [])], at = p => ({ time: sec(p.x ?? p.t), price: p.price });
+    pts.forEach((p, k) => {
+      if (k > 0) shapes.push({ type: 'line', from: at(pts[k - 1]), to: at(p), color: k <= 5 ? ORANGE : PURPLE });
+      // In a drop P0 is a high and the ends alternate; the A-B-C continues the alternation from P5
+      if (k > 0) shapes.push({ type: 'mark', ...at(p), text: k <= 5 ? String(k) : 'ABC'[k - 6], color: k <= 5 ? ORANGE : PURPLE, above: (k % 2 === 0) === (u > 0) });
+    });
+    for (const ev of s.events.filter(e => e.type.endsWith('-finished'))) {
+      const abc = ev.type === 'abc-finished', type = abc ? `abc-after-${s.dir}` : `impulse-${s.dir}`, long = ev.side === 'BUY';
+      const failed = s.events.some(e => e.type === (abc ? 'abc-invalid' : 'impulse-invalid'));
+      const earned = (cells || []).find(c => c.type === type)?.label === ev.side;
+      const text = failed ? 'INVALID' : `${earned ? '' : 'PRACTICE: '}${ev.side}\nwrong ${long ? 'under' : 'over'} ${fmt(ev.wrongIf)}`;
+      const end = at(abc ? s.abc[2] : s.imp[5]).time - 8 * 3600;
+      shapes.push({ type: 'level', from: { time: end - 2 * 86400, price: ev.wrongIf }, to: { time: end, price: ev.wrongIf }, text, above: !long,
+        color: failed || !earned ? GREY : long ? GREEN : RED });
+    }
+  }
+  return shapes;
+}
+
+// The exact 5m time of each turning point's extreme inside its 4h candle, cached by point
+async function exactTimes(structures, cache) {
+  for (const p of structures.flatMap(s => [...s.imp, ...(s.abc || [])])) {
+    const k = `${p.t}|${p.price}`;
+    if (!(k in cache)) {
+      const r = await fetch(`https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=5m&limit=48&startTime=${p.t}`);
+      if (!r.ok) throw new Error(`binance 5m http ${r.status}`);
+      cache[k] = +((await r.json()).find(b => +b[2] === p.price || +b[3] === p.price)?.[0] ?? p.t);
+    }
+    p.x = cache[k];
+  }
+}
+
+const wavesScript = (oldIds, shapes) => `(async function () {
+  var api = ${API}, old = ${JSON.stringify(oldIds)}, specs = ${JSON.stringify(shapes)}, ids = [];
+  var have = api.getAllShapes().map(function (s) { return s.id; });
+  old.forEach(function (id) { if (have.indexOf(id) > -1) api.removeEntity(id); });
+  for (var i = 0; i < specs.length; i++) {
+    var s = specs[i];
+    if (s.type === 'line') ids.push(await api.createMultipointShape([s.from, s.to], { shape: 'trend_line', lock: true,
+      overrides: { linecolor: s.color, linewidth: 2, linestyle: 0, extendLeft: false, extendRight: false, showLabel: false } }));
+    // A level's text ends at the line's right end; vertLabelsAlign 'bottom' puts it above the line, 'top' below
+    else if (s.type === 'level') ids.push(await api.createMultipointShape([s.from, s.to], { shape: 'trend_line', text: s.text, lock: true,
+      overrides: { linecolor: s.color, linewidth: 2, linestyle: 2, extendLeft: false, extendRight: false, showLabel: true, textcolor: s.color,
+        fontsize: 13, bold: true, horzLabelsAlign: 'right', vertLabelsAlign: s.above ? 'bottom' : 'top' } }));
+    else ids.push(await api.createShape({ time: s.time, price: s.price }, { shape: s.above ? 'arrow_down' : 'arrow_up', text: s.text, lock: true,
+      overrides: { color: s.color, arrowColor: s.color, fontsize: 13, bold: true, showLabel: true } }));
+  }
+  return ids;
+})()`;
+const minutes = res => /^\d+$/.test(res) ? +res : /^\d*D$/.test(res) ? 1440 * (+res.slice(0, -1) || 1) : 10080; // '60', '1D', 'W'
+
+// Redraw the waves when the picture changed, or when the chart is now finer than the timeframe they were drawn on.
+// ws is the coach's s.waves; returns what happened, for its status
+async function syncWaves(ws, structures, cells) {
+  await exactTimes(structures, ws.exact ??= {});
+  const shapes = layoutWaves(structures, cells), key = JSON.stringify([STYLE_WAVES, shapes]);
+  if (ws.key === key && (ws.res ?? Infinity) <= FINEST) return 'unchanged';
+  const lock = await acquireLock(10_000, 'btc-coach-waves');
+  if (!lock) return 'tradingview busy';
+  let chart = null;
+  try {
+    chart = await openChart(ws);
+    if (!chart) return 'no BTCUSDT.P chart';
+    ws.chart = chart.id;
+    const res = minutes(await evaluate(chart.c, `${API}.resolution()`));
+    if (ws.key === key && res >= ws.res) return 'unchanged';
+    const old = [...(ws.ids || []), ...(ws.handRemoved ? [] : HAND_DRAWN)];
+    Object.assign(ws, { key, res, ids: await evaluate(chart.c, wavesScript(old, shapes)), handRemoved: true });
+    return `drew ${shapes.length}`;
+  } finally {
+    try { await chart?.c.close(); } catch { /* already closed */ }
+    releaseLock(lock);
+  }
+}
+
+module.exports = { syncChart, layout, layoutWaves, syncWaves, minutes };

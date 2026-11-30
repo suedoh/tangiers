@@ -119,7 +119,7 @@ function abcFinish(bars, imp, abc) {
 // ── The tracker: walks closed 4h bars one at a time, following one structure at a time ──────────────────────────────
 // Tracker   = { phase: 'seek' | 'impulse' | 'abc', lastT, recent: Structure[] (last 3, newest last), seen: string[] }
 // Structure = { id, dir, imp: Pt[6], abc: Pt[3] | null, weakC, events: WaveEvent[], endT: number | null }
-// WaveEvent = { type, id, dir, side, imp, abc, weakC, at: { t, ct, close }, wrongIf }
+// WaveEvent = { type, id, dir, side, imp, abc, weakC, at: { t, ct, close, high, low }, wrongIf }
 // A Pt is { t, price }. At each bar the detector sees the last LOOKBACK + K bars up to it and nothing later, and an
 // event's `at` is the bar it is first reported on. A structure open in the tracker is recent.at(-1) with endT null.
 const fresh = () => ({ phase: 'seek', lastT: 0, recent: [], seen: [] });
@@ -134,7 +134,7 @@ function waveStep(bars, tracker, now = Infinity) {
     const Wb = B.slice(e + 1 - span, e + 1), last = Wb.length - 1, bar = Wb[last], sw = swings(Wb);
     const cur = tr.phase === 'seek' ? null : tr.recent.at(-1);
     const emit = (type, side, wrongIf) => {
-      const ev = { type, id: cur.id, dir: cur.dir, side, imp: cur.imp, abc: cur.abc, weakC: cur.weakC, at: { t: bar.t, ct: bar.ct, close: bar.c }, wrongIf };
+      const ev = { type, id: cur.id, dir: cur.dir, side, imp: cur.imp, abc: cur.abc, weakC: cur.weakC, at: { t: bar.t, ct: bar.ct, close: bar.c, high: bar.h, low: bar.l }, wrongIf };
       cur.events.push(ev); events.push(ev); seen.add(`${type}:${cur.id}`);
     };
     const end = () => { cur.endT = bar.t; tr.phase = 'seek'; };
@@ -144,7 +144,7 @@ function waveStep(bars, tracker, now = Infinity) {
         const s = { id: impId(imp), dir: imp.dir, imp: imp.pts.map(pt), abc: null, weakC: false, events: [], endT: null };
         tr.recent = [...tr.recent, s].slice(-3); tr.phase = 'impulse';
         const cur2 = s, ev = { type: 'impulse-finished', id: s.id, dir: s.dir, side: s.dir === 'down' ? 'BUY' : 'SELL', imp: s.imp, abc: null, weakC: false,
-          at: { t: bar.t, ct: bar.ct, close: bar.c }, wrongIf: s.imp[5].price };
+          at: { t: bar.t, ct: bar.ct, close: bar.c, high: bar.h, low: bar.l }, wrongIf: s.imp[5].price };
         cur2.events.push(ev); events.push(ev); seen.add(`impulse-finished:${s.id}`);
       }
     } else {
